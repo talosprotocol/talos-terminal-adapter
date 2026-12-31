@@ -44,11 +44,13 @@ class WriteAheadLog:
         self.wal_dir = os.path.expanduser(wal_dir)
         self.wal_path = os.path.join(self.wal_dir, f"{session_id}.wal")
         self.sequence = 0
-        
+        self._needs_recovery = os.path.exists(self.wal_path)
         os.makedirs(self.wal_dir, exist_ok=True)
-    
+
     def append(self, action: TerminalAction) -> None:
         """Append an action to the WAL (sync write for durability)."""
+        if self._needs_recovery:
+            self.recover()
         entry = WALEntry(
             sequence=self.sequence,
             action_id=action.action_id,
@@ -60,43 +62,52 @@ class WriteAheadLog:
             risk_level=action.risk_level.value
         )
         
-        with open(self.wal_path, 'a') as f:
+        # After a failed or interrupted write, rescan before another append.
+        self._needs_recovery = True
+        with open(self.wal_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(asdict(entry)) + "\n")
             f.flush()
             os.fsync(f.fileno())  # Force write to disk
         
         self.sequence += 1
-    
+        self._needs_recovery = False
+
     def recover(self) -> List[TerminalAction]:
-        """Recover actions from WAL after crash."""
+        """Restore the next position only after validating every committed line."""
+        self._needs_recovery = True
         actions = []
-        
-        if not os.path.exists(self.wal_path):
-            return actions
-        
-        with open(self.wal_path, 'r') as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                data = json.loads(line)
-                action = TerminalAction(
-                    action_id=data["action_id"],
-                    session_id=data["session_id"],
-                    timestamp=datetime.fromisoformat(data["timestamp"]),
-                    command=data["command"],
-                    args=data["args"],
-                    cwd=data["cwd"],
-                    risk_level=RiskLevel(data["risk_level"])
-                )
-                actions.append(action)
-        
+        if os.path.exists(self.wal_path):
+            with open(self.wal_path, "r", encoding="utf-8") as stream:
+                for number, line in enumerate(stream, 1):
+                    try:
+                        if not line.endswith("\n"):
+                            raise ValueError("Incomplete record")
+                        data = json.loads(line)
+                        sequence = data["sequence"]
+                        if type(sequence) is not int or sequence != len(actions):
+                            raise ValueError("Unexpected log sequence")
+                        action = TerminalAction(
+                            action_id=data["action_id"],
+                            session_id=data["session_id"],
+                            timestamp=datetime.fromisoformat(data["timestamp"]),
+                            command=data["command"],
+                            args=data["args"],
+                            cwd=data["cwd"],
+                            risk_level=RiskLevel(data["risk_level"]),
+                        )
+                    except (ValueError, TypeError, KeyError) as exc:
+                        raise ValueError(f"Invalid WAL record at line {number}") from exc
+                    actions.append(action)
+        self.sequence = len(actions)
+        self._needs_recovery = False
         return actions
-    
+
     def truncate(self) -> None:
         """Truncate WAL after successful anchor (checkpoint)."""
         if os.path.exists(self.wal_path):
             os.truncate(self.wal_path, 0)
         self.sequence = 0
+        self._needs_recovery = False
 
 
 class SessionManager:
